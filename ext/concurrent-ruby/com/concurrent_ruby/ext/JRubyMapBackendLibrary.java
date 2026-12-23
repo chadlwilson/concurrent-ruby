@@ -3,9 +3,6 @@ package com.concurrent_ruby.ext;
 import org.jruby.*;
 import org.jruby.anno.JRubyClass;
 import org.jruby.anno.JRubyMethod;
-import com.concurrent_ruby.ext.jsr166e.ConcurrentHashMap;
-import com.concurrent_ruby.ext.jsr166e.ConcurrentHashMapV8;
-import com.concurrent_ruby.ext.jsr166e.nounsafe.*;
 import org.jruby.runtime.Block;
 import org.jruby.runtime.ObjectAllocator;
 import org.jruby.runtime.ThreadContext;
@@ -14,6 +11,7 @@ import org.jruby.runtime.load.Library;
 
 import java.io.IOException;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static org.jruby.runtime.Visibility.PRIVATE;
 
@@ -44,43 +42,14 @@ public class JRubyMapBackendLibrary implements Library {
       static final int DEFAULT_INITIAL_CAPACITY = 16;
       static final float DEFAULT_LOAD_FACTOR = 0.75f;
 
-      public static final boolean CAN_USE_UNSAFE_CHM = canUseUnsafeCHM();
-
       private ConcurrentHashMap<IRubyObject, IRubyObject> map;
 
       private static ConcurrentHashMap<IRubyObject, IRubyObject> newCHM(int initialCapacity, float loadFactor) {
-        if (CAN_USE_UNSAFE_CHM) {
-          return new ConcurrentHashMapV8<IRubyObject, IRubyObject>(initialCapacity, loadFactor);
-        } else {
-          return new com.concurrent_ruby.ext.jsr166e.nounsafe.ConcurrentHashMapV8<IRubyObject, IRubyObject>(initialCapacity, loadFactor);
-        }
+        return new ConcurrentHashMap<IRubyObject, IRubyObject>(initialCapacity, loadFactor);
       }
 
       private static ConcurrentHashMap<IRubyObject, IRubyObject> newCHM() {
         return newCHM(DEFAULT_INITIAL_CAPACITY, DEFAULT_LOAD_FACTOR);
-      }
-
-      private static boolean canUseUnsafeCHM() {
-        try {
-          new com.concurrent_ruby.ext.jsr166e.ConcurrentHashMapV8(); // force class load and initialization
-          return true;
-        } catch (Throwable t) { // ensuring we really do catch everything
-          // Doug's Unsafe setup errors always have this "Could not ini.." message
-          if (isCausedBySecurityException(t)) {
-            return false;
-          }
-          throw (t instanceof RuntimeException ? (RuntimeException) t : new RuntimeException(t));
-        }
-      }
-
-      private static boolean isCausedBySecurityException(Throwable t) {
-        while (t != null) {
-          if ((t.getMessage() != null && t.getMessage().contains("Could not initialize intrinsics")) || t instanceof SecurityException) {
-            return true;
-          }
-          t = t.getCause();
-        }
-        return false;
       }
 
       public JRubyMapBackend(Ruby runtime, RubyClass klass) {
@@ -132,48 +101,31 @@ public class JRubyMapBackendLibrary implements Library {
 
       @JRubyMethod
       public IRubyObject compute_if_absent(final ThreadContext context, final IRubyObject key, final Block block) {
-        return map.computeIfAbsent(key, new ConcurrentHashMap.Fun<IRubyObject, IRubyObject>() {
-          @Override
-          public IRubyObject apply(IRubyObject key) {
-            return block.yieldSpecific(context);
-          }
-        });
+        return map.computeIfAbsent(key, k -> block.yieldSpecific(context));
       }
 
       @JRubyMethod
       public IRubyObject compute_if_present(final ThreadContext context, final IRubyObject key, final Block block) {
-        IRubyObject result = map.computeIfPresent(key, new ConcurrentHashMap.BiFun<IRubyObject, IRubyObject, IRubyObject>() {
-          @Override
-          public IRubyObject apply(IRubyObject key, IRubyObject oldValue) {
-            IRubyObject result = block.yieldSpecific(context, oldValue == null ? context.getRuntime().getNil() : oldValue);
-            return result.isNil() ? null : result;
-          }
-        });
+        IRubyObject result = map.computeIfPresent(key, (k, oldValue) -> yieldOrRemove(context, block, oldValue));
         return result == null ? context.getRuntime().getNil() : result;
       }
 
       @JRubyMethod
       public IRubyObject compute(final ThreadContext context, final IRubyObject key, final Block block) {
-        IRubyObject result = map.compute(key, new ConcurrentHashMap.BiFun<IRubyObject, IRubyObject, IRubyObject>() {
-          @Override
-          public IRubyObject apply(IRubyObject key, IRubyObject oldValue) {
-            IRubyObject result = block.yieldSpecific(context, oldValue == null ? context.getRuntime().getNil() : oldValue);
-            return result.isNil() ? null : result;
-          }
-        });
+        IRubyObject result = map.compute(key, (k, oldValue) -> yieldOrRemove(context, block, oldValue));
         return result == null ? context.getRuntime().getNil() : result;
       }
 
       @JRubyMethod
       public IRubyObject merge_pair(final ThreadContext context, final IRubyObject key, final IRubyObject value, final Block block) {
-        IRubyObject result = map.merge(key, value, new ConcurrentHashMap.BiFun<IRubyObject, IRubyObject, IRubyObject>() {
-          @Override
-          public IRubyObject apply(IRubyObject oldValue, IRubyObject newValue) {
-            IRubyObject result = block.yieldSpecific(context, oldValue == null ? context.getRuntime().getNil() : oldValue);
-            return result.isNil() ? null : result;
-          }
-        });
+        IRubyObject result = map.merge(key, value, (oldValue, newValue) -> yieldOrRemove(context, block, oldValue));
         return result == null ? context.getRuntime().getNil() : result;
+      }
+
+      // Yields the current value (nil if absent) and maps a nil block result to null, which removes the entry.
+      private static IRubyObject yieldOrRemove(ThreadContext context, Block block, IRubyObject oldValue) {
+        IRubyObject result = block.yieldSpecific(context, oldValue == null ? context.getRuntime().getNil() : oldValue);
+        return result.isNil() ? null : result;
       }
 
       @JRubyMethod
@@ -188,8 +140,13 @@ public class JRubyMapBackendLibrary implements Library {
 
       @JRubyMethod
       public IRubyObject key(IRubyObject value) {
-        final IRubyObject key = map.findKey(value);
-        return key == null ? getRuntime().getNil() : key;
+        for (Map.Entry<IRubyObject, IRubyObject> entry : map.entrySet()) {
+          IRubyObject v = entry.getValue();
+          if (v == value || value.equals(v)) {
+            return entry.getKey();
+          }
+        }
+        return getRuntime().getNil();
       }
 
       @JRubyMethod
@@ -236,7 +193,7 @@ public class JRubyMapBackendLibrary implements Library {
 
       @JRubyMethod
       public IRubyObject get_or_default(IRubyObject key, IRubyObject defaultValue) {
-        return map.getValueOrDefault(key, defaultValue);
+        return map.getOrDefault(key, defaultValue);
       }
 
       @JRubyMethod(visibility = PRIVATE)
